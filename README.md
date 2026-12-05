@@ -17,6 +17,7 @@ The project features a dual-engine design optimized to work efficiently across b
 Ensure your local repository contains the following files before launching the installation process:
 
 ```text
+├── clipa-lib       # Shared config, storage path, and display helpers
 ├── clipa-monitor   # Background clipboard event listener daemon
 ├── clipa-menu      # Graphical search and selection interface
 ├── setup.sh        # Universal Linux setup script
@@ -58,6 +59,35 @@ The `setup.sh` installer automatically detects your distribution (`apt`, `pacman
    ./setup.sh
    ```
 4. Refresh your shell profile if `~/.local/bin` was just added (`source ~/.bashrc`, `source ~/.zshrc`, or restart your terminal).
+
+## Configuration (`~/.config/clipa/config`)
+
+`setup.sh` creates `~/.config/clipa/config` on first install (and never overwrites it on re-runs). You can edit it anytime—changes apply automatically on the next copy or menu launch without reinstalling or restarting `clipa-monitor`:
+
+```ini
+# Storage backend:
+#   memory - Save clips in RAM (tmpfs: zero disk writes, fastest retrieval, cleared on reboot)
+#   file   - Save clips to a persistent file on disk
+STORAGE_MODE=memory
+
+# File path used when STORAGE_MODE=file
+HISTORY_FILE="$HOME/.clipboard_history.txt"
+
+# Optional override path when STORAGE_MODE=memory (empty = auto tmpfs)
+MEMORY_FILE=""
+
+# Maximum number of clipboard entries to retain (0 = unlimited)
+MAX_HISTORY=500
+
+# Polling interval in seconds (only used on X11 when clipnotify is not installed)
+POLL_INTERVAL=0.5
+
+# Launcher backend: auto | rofi | wofi | fuzzel | dmenu
+MENU_BACKEND=auto
+```
+
+* **`memory` mode (default):** Stores clipboard history in kernel RAM (`tmpfs` under `$XDG_RUNTIME_DIR` or `/dev/shm` with `0600` permissions) with zero SSD/HDD writes and sub-millisecond retrieval.
+* **`file` mode:** Stores clipboard history persistently on disk (`HISTORY_FILE`) across reboots.
 
 ## Testing
 

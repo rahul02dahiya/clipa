@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Shared configuration, storage path, and display-detection helpers for Clipa.
+
+clipa_init_runtime() {
+    UID_NUM="${UID:-$(id -u)}"
+    RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+    if [ ! -d "$RUNTIME_DIR" ] || [ ! -w "$RUNTIME_DIR" ]; then
+        RUNTIME_DIR="/tmp"
+    fi
+
+    CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+    CONFIG_FILE="${CLIPA_CONFIG_FILE:-$CONFIG_DIR/clipa/config}"
+    LOCK_FILE="$RUNTIME_DIR/clipa-${UID_NUM}.lock"
+    PID_FILE="$RUNTIME_DIR/clipa-monitor-${UID_NUM}.pid"
+}
+
+clipa_trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+clipa_expand_path() {
+    local p="$1"
+    case "$p" in
+        "~")   p="$HOME" ;;
+        "~/"*) p="$HOME/${p#~/}" ;;
+    esac
+    p="${p//\$\{HOME\}/$HOME}"
+    p="${p//\$HOME/$HOME}"
+    p="${p//\$\{XDG_RUNTIME_DIR\}/$RUNTIME_DIR}"
+    p="${p//\$XDG_RUNTIME_DIR/$RUNTIME_DIR}"
+    printf '%s' "$p"
+}
+
+clipa_is_tmpfs_dir() {
+    local dir="$1"
+    [ -d "$dir" ] && [ -w "$dir" ] || return 1
+    local fstype
+    fstype="$(df -T "$dir" 2>/dev/null | awk 'NR==2 {print $2}')"
+    [ "$fstype" = "tmpfs" ] || [ "$fstype" = "ramfs" ]
+}
+
+clipa_resolve_memory_file() {
+    if [ -n "${MEMORY_FILE:-}" ]; then
+        printf '%s' "$MEMORY_FILE"
+        return 0
+    fi
+    if clipa_is_tmpfs_dir "$RUNTIME_DIR"; then
+        printf '%s' "$RUNTIME_DIR/clipa-history.txt"
+        return 0
+    fi
+    if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+        printf '%s' "/dev/shm/clipa-${UID_NUM}-history.txt"
+        return 0
+    fi
+    printf '%s' "$RUNTIME_DIR/clipa-${UID_NUM}-history.txt"
+}
+
+# Parse KEY=VALUE config safely without sourcing/evaluating arbitrary shell code.
+clipa_load_config() {
+    STORAGE_MODE="memory"
+    HISTORY_FILE="$HOME/.clipboard_history.txt"
+    MEMORY_FILE=""
+    MAX_HISTORY="500"
+    POLL_INTERVAL="0.5"
+    MENU_BACKEND_CFG="auto"
+
+    if [ -r "$CONFIG_FILE" ]; then
+        local raw_line line key val first_ch last_ch
+        while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+            raw_line="${raw_line%$'\r'}"
+            line="$(clipa_trim "$raw_line")"
+            [ -z "$line" ] && continue
+            [[ "$line" == \#* ]] && continue
+            [[ "$line" =~ ^[A-Z_][A-Z0-9_]*= ]] || continue
+
+            key="${line%%=*}"
+            val="$(clipa_trim "${line#*=}")"
+            if [ "${#val}" -ge 2 ]; then
+                first_ch="${val:0:1}"
+                last_ch="${val: -1}"
+                if { [ "$first_ch" = '"' ] && [ "$last_ch" = '"' ]; } || \
+                   { [ "$first_ch" = "'" ] && [ "$last_ch" = "'" ]; }; then
+                    val="${val:1:${#val}-2}"
+                fi
+            fi
+
+            case "$key" in
+                STORAGE_MODE)
+                    val="${val,,}"
+                    if [ "$val" = "memory" ] || [ "$val" = "file" ]; then
+                        STORAGE_MODE="$val"
+                    fi
+                    ;;
+                HISTORY_FILE)
+                    if [ -n "$val" ]; then
+                        HISTORY_FILE="$(clipa_expand_path "$val")"
+                    fi
+                    ;;
+                MEMORY_FILE)
+                    MEMORY_FILE="$(clipa_expand_path "$val")"
+                    ;;
+                MAX_HISTORY)
+                    if [[ "$val" =~ ^[0-9]+$ ]]; then
+                        MAX_HISTORY="$val"
+                    fi
+                    ;;
+                POLL_INTERVAL)
+                    if [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+                        POLL_INTERVAL="$val"
+                    fi
+                    ;;
+                MENU_BACKEND)
+                    val="${val,,}"
+                    case "$val" in
+                        auto|rofi|wofi|fuzzel|dmenu) MENU_BACKEND_CFG="$val" ;;
+                    esac
+                    ;;
+            esac
+        done < "$CONFIG_FILE"
+    fi
+
+    # Environment overrides take precedence over config file values.
+    if [ -n "${CLIPA_STORAGE_MODE:-}" ]; then
+        local env_mode="${CLIPA_STORAGE_MODE,,}"
+        if [ "$env_mode" = "memory" ] || [ "$env_mode" = "file" ]; then
+            STORAGE_MODE="$env_mode"
+        fi
+    fi
+    if [ -n "${CLIPA_MEMORY_FILE:-}" ]; then
+        MEMORY_FILE="$(clipa_expand_path "$CLIPA_MEMORY_FILE")"
+    fi
+    if [[ "${CLIPA_MAX_HISTORY:-}" =~ ^[0-9]+$ ]]; then
+        MAX_HISTORY="$CLIPA_MAX_HISTORY"
+    fi
+    if [[ "${CLIPA_POLL_INTERVAL:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        POLL_INTERVAL="$CLIPA_POLL_INTERVAL"
+    fi
+    if [ -n "${CLIPA_MENU:-}" ]; then
+        MENU_BACKEND_CFG="$CLIPA_MENU"
+    fi
+
+    if [ -n "${CLIPA_HISTORY_FILE:-}" ]; then
+        ACTIVE_HISTORY_FILE="$CLIPA_HISTORY_FILE"
+    elif [ "$STORAGE_MODE" = "memory" ]; then
+        ACTIVE_HISTORY_FILE="$(clipa_resolve_memory_file)"
+    else
+        ACTIVE_HISTORY_FILE="$HISTORY_FILE"
+    fi
+}
+
+clipa_ensure_history_file() {
+    local hist_dir
+    hist_dir="$(dirname "$ACTIVE_HISTORY_FILE")"
+    [ -d "$hist_dir" ] || mkdir -p "$hist_dir"
+    if [ ! -f "$ACTIVE_HISTORY_FILE" ]; then
+        (umask 077 && : > "$ACTIVE_HISTORY_FILE")
+    fi
+}
+
+clipa_resolve_wayland_display() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        return 0
+    fi
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+        local sock
+        for sock in "$RUNTIME_DIR"/wayland-[0-9]*; do
+            if [ -S "$sock" ]; then
+                WAYLAND_DISPLAY="$(basename "$sock")"
+                export WAYLAND_DISPLAY
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+clipa_write_default_config() {
+    local target="$1"
+    [ -e "$target" ] && return 0
+    mkdir -p "$(dirname "$target")"
+    cat <<'EOF' > "$target"
+# Clipa Configuration
+# Edit this file anytime — changes apply automatically on the next copy or menu launch.
+
+# Storage backend:
+#   memory - Save clips in RAM (tmpfs: zero disk writes, fastest retrieval, cleared on reboot)
+#   file   - Save clips to a persistent file on disk
+STORAGE_MODE=memory
+
+# File path used when STORAGE_MODE=file
+HISTORY_FILE="$HOME/.clipboard_history.txt"
+
+# Optional path override when STORAGE_MODE=memory (empty = auto tmpfs /dev/shm or $XDG_RUNTIME_DIR)
+MEMORY_FILE=""
+
+# Maximum number of clipboard entries to retain (0 = unlimited)
+MAX_HISTORY=500
+
+# Polling interval in seconds (only used on X11 when clipnotify is not installed)
+POLL_INTERVAL=0.5
+
+# Launcher backend: auto | rofi | wofi | fuzzel | dmenu
+MENU_BACKEND=auto
+EOF
+}

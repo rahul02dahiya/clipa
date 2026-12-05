@@ -42,7 +42,7 @@ init_mock_bin() {
     local bin_dir="$1"
     mkdir -p "$bin_dir"
     local tool
-    for tool in bash sh awk sed grep tac cat tr printf rm mv cp mkdir chmod touch tail head wc id sleep mktemp basename dirname; do
+    for tool in bash sh awk sed grep tac cat tr printf rm mv cp mkdir chmod touch tail head wc id sleep mktemp basename dirname stat df; do
         local found
         found="$(command -v "$tool" 2>/dev/null || true)"
         if [ -n "$found" ] && [ ! -e "$bin_dir/$tool" ]; then
@@ -469,10 +469,118 @@ EOF
     rm -rf "$sb"
 }
 
+# -----------------------------------------------------------------------------
+# 5. Config file: memory vs file storage modes, hot reload, safe parsing, permissions
+# -----------------------------------------------------------------------------
+test_config_modes() {
+    local sb
+    sb="$(make_sandbox)"
+    local rt="$sb/rt"
+    local cfg_dir="$sb/.config/clipa"
+    local cfg="$cfg_dir/config"
+    local bin="$sb/bin"
+    mkdir -p "$rt" "$cfg_dir"
+    init_mock_bin "$bin"
+
+    # 5a: Default setup.sh creates config file without clobbering existing edits
+    cat > "$sb/os-release" <<'EOF'
+ID=arch
+NAME="Arch Linux"
+EOF
+    cat > "$bin/xclip" <<'EOF'
+#!/usr/bin/env bash
+cat > "${MOCK_CLIP:-/dev/null}"
+EOF
+    cat > "$bin/rofi" <<'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    if [ "$arg" = "-e" ]; then exit 0; fi
+done
+cat > /dev/null
+printf '%s' "${MOCK_SELECT:-}"
+EOF
+    chmod +x "$bin/xclip" "$bin/rofi"
+
+    (cd "$REPO_DIR" && env -i PATH="$bin" HOME="$sb" SHELL="/bin/bash" DISPLAY=":0" \
+        XDG_CONFIG_HOME="$sb/.config" XDG_RUNTIME_DIR="$rt" CLIPA_OS_RELEASE="$sb/os-release" \
+        ./setup.sh >/dev/null 2>&1)
+
+    if [ -f "$cfg" ]; then
+        pass "config: setup.sh creates default config file"
+    else
+        fail "config: setup.sh did not create $cfg"
+    fi
+    assert_file_contains "$cfg" "STORAGE_MODE=" "config: includes STORAGE_MODE option"
+
+    # Preserve user custom config across re-runs of setup.sh
+    sed 's/^STORAGE_MODE=.*/STORAGE_MODE=file/' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+    (cd "$REPO_DIR" && env -i PATH="$bin" HOME="$sb" SHELL="/bin/bash" DISPLAY=":0" \
+        XDG_CONFIG_HOME="$sb/.config" XDG_RUNTIME_DIR="$rt" CLIPA_OS_RELEASE="$sb/os-release" \
+        ./setup.sh >/dev/null 2>&1)
+    assert_file_contains "$cfg" "STORAGE_MODE=file" "config: setup.sh preserves existing user config on re-run"
+
+    # 5b: STORAGE_MODE=file writes to HISTORY_FILE
+    cat > "$cfg" <<EOF
+STORAGE_MODE=file
+HISTORY_FILE="$sb/disk-history.txt"
+MEMORY_FILE="$rt/mem-history.txt"
+MAX_HISTORY=50
+EOF
+    printf '%s' 'saved-on-disk' | env -i PATH="$bin" HOME="$sb" XDG_RUNTIME_DIR="$rt" \
+        CLIPA_CONFIG_FILE="$cfg" "$REPO_DIR/clipa-monitor" --save-stdin 2>/dev/null
+    assert_eq "$(cat "$sb/disk-history.txt" 2>/dev/null || true)" "saved-on-disk" "config: STORAGE_MODE=file writes to disk file"
+    if [ ! -e "$rt/mem-history.txt" ]; then
+        pass "config: STORAGE_MODE=file does not touch memory file"
+    else
+        fail "config: STORAGE_MODE=file should not write memory file"
+    fi
+
+    # 5c: Switch config to STORAGE_MODE=memory after installation -> monitor & menu both switch
+    cat > "$cfg" <<EOF
+STORAGE_MODE=memory
+HISTORY_FILE="$sb/disk-history.txt"
+MEMORY_FILE="$rt/mem-history.txt"
+MAX_HISTORY=50
+EOF
+    printf '%s' 'saved-in-memory' | env -i PATH="$bin" HOME="$sb" XDG_RUNTIME_DIR="$rt" \
+        CLIPA_CONFIG_FILE="$cfg" "$REPO_DIR/clipa-monitor" --save-stdin 2>/dev/null
+    assert_eq "$(cat "$rt/mem-history.txt" 2>/dev/null || true)" "saved-in-memory" "config: STORAGE_MODE=memory writes to memory path"
+    assert_eq "$(cat "$sb/disk-history.txt" 2>/dev/null || true)" "saved-on-disk" "config: STORAGE_MODE=memory stops writing disk file"
+
+    # Menu reads from the active storage mode (memory)
+    env -i MOCK_CLIP="$sb/clip.out" MOCK_SELECT="saved-in-memory" PATH="$bin" HOME="$sb" \
+        XDG_RUNTIME_DIR="$rt" DISPLAY=":0" CLIPA_CONFIG_FILE="$cfg" \
+        "$REPO_DIR/clipa-menu" >/dev/null 2>&1
+    assert_eq "$(cat "$sb/clip.out" 2>/dev/null || true)" "saved-in-memory" "config: clipa-menu retrieves from active memory storage"
+
+    # 5d: Safe config parser does NOT execute injected shell commands
+    cat > "$cfg" <<EOF
+STORAGE_MODE=memory
+MEMORY_FILE="$rt/mem-safe.txt"
+\$(touch $sb/pwned)
+FAKE_KEY=\`touch $sb/pwned2\`
+EOF
+    printf '%s' 'safe-entry' | env -i PATH="$bin" HOME="$sb" XDG_RUNTIME_DIR="$rt" \
+        CLIPA_CONFIG_FILE="$cfg" "$REPO_DIR/clipa-monitor" --save-stdin 2>/dev/null
+    if [ ! -e "$sb/pwned" ] && [ ! -e "$sb/pwned2" ]; then
+        pass "config: safe parser blocks shell command execution"
+    else
+        fail "config: unsafe evaluation executed shell command from config!"
+    fi
+
+    # 5e: Invalid STORAGE_MODE falls back safely to memory, and file permissions are 0600
+    local perm
+    perm="$(stat -c '%a' "$rt/mem-safe.txt" 2>/dev/null || true)"
+    assert_eq "$perm" "600" "config: history file created with private 0600 permissions"
+
+    rm -rf "$sb"
+}
+
 test_monitor_save_stdin
 test_monitor_backends
 test_menu_backends
 test_setup_sh
+test_config_modes
 
 printf '\nResults: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -1,29 +1,16 @@
 #!/usr/bin/env bash
 
-UID_NUM="${UID:-$(id -u)}"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-if [ ! -d "$RUNTIME_DIR" ] || [ ! -w "$RUNTIME_DIR" ]; then
-    RUNTIME_DIR="/tmp"
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 
-HISTORY_FILE="${CLIPA_HISTORY_FILE:-$HOME/.clipboard_history.txt}"
-MAX_HISTORY="${CLIPA_MAX_HISTORY:-500}"
-POLL_INTERVAL="${CLIPA_POLL_INTERVAL:-0.5}"
-LOCK_FILE="$RUNTIME_DIR/clipa-${UID_NUM}.lock"
-PID_FILE="$RUNTIME_DIR/clipa-monitor-${UID_NUM}.pid"
-SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+# shellcheck source=clipa-lib
+. "$SCRIPT_DIR/clipa-lib"
 
-ensure_history_file() {
-    local hist_dir
-    hist_dir="$(dirname "$HISTORY_FILE")"
-    [ -d "$hist_dir" ] || mkdir -p "$hist_dir"
-    [ -f "$HISTORY_FILE" ] || touch "$HISTORY_FILE"
-}
+clipa_init_runtime
+clipa_load_config
 
-# Flatten multi-line content onto one row without interpreting escape sequences or flags.
-encode_clipboard() {
-    printf '%s' "$1" | tr -d '\r' | awk 'NR > 1 { printf "[NEWLINE_PLACEHOLDER]" } { printf "%s", $0 }'
-}
+LAST_ENCODED=""
+LAST_ACTIVE_FILE=""
 
 process_and_save() {
     local raw_clip="$1"
@@ -31,44 +18,63 @@ process_and_save() {
         return 0
     fi
 
-    ensure_history_file
+    # Reload config so changes to STORAGE_MODE / MAX_HISTORY apply immediately.
+    clipa_load_config
 
-    local encoded
-    encoded="$(encode_clipboard "$raw_clip")"
+    local cleaned="${raw_clip//$'\r'/}"
+    local encoded="${cleaned//$'\n'/[NEWLINE_PLACEHOLDER]}"
     if [ -z "$encoded" ]; then
         return 0
     fi
 
-    local last_saved
-    last_saved="$(tail -n 1 "$HISTORY_FILE" 2>/dev/null || true)"
-    if [ "$encoded" = "$last_saved" ]; then
+    if [ "$ACTIVE_HISTORY_FILE" = "$LAST_ACTIVE_FILE" ] && \
+       [ "$encoded" = "$LAST_ENCODED" ] && \
+       [ -s "$ACTIVE_HISTORY_FILE" ]; then
         return 0
     fi
 
-    local tmp_file
-    tmp_file="$(mktemp "${RUNTIME_DIR}/clipa-hist.XXXXXX")"
-    if grep -F -x -q -- "$encoded" "$HISTORY_FILE" 2>/dev/null; then
-        grep -F -x -v -- "$encoded" "$HISTORY_FILE" > "$tmp_file" || true
-    else
-        cat "$HISTORY_FILE" > "$tmp_file"
+    clipa_ensure_history_file
+
+    local existing=()
+    mapfile -t existing < "$ACTIVE_HISTORY_FILE"
+    local count="${#existing[@]}"
+    if [ "$count" -gt 0 ] && [ "${existing[$((count - 1))]}" = "$encoded" ]; then
+        LAST_ENCODED="$encoded"
+        LAST_ACTIVE_FILE="$ACTIVE_HISTORY_FILE"
+        return 0
     fi
-    printf '%s\n' "$encoded" >> "$tmp_file"
+
+    local new_items=()
+    local item
+    for item in "${existing[@]}"; do
+        [ -z "$item" ] && continue
+        [ "$item" = "$encoded" ] && continue
+        new_items+=("$item")
+    done
+    new_items+=("$encoded")
 
     if [[ "$MAX_HISTORY" =~ ^[0-9]+$ ]] && [ "$MAX_HISTORY" -gt 0 ]; then
-        local total_lines
-        total_lines="$(wc -l < "$tmp_file" | tr -d ' ')"
-        if [ "$total_lines" -gt "$MAX_HISTORY" ]; then
-            local trim_file
-            trim_file="$(mktemp "${RUNTIME_DIR}/clipa-trim.XXXXXX")"
-            tail -n "$MAX_HISTORY" "$tmp_file" > "$trim_file"
-            mv "$trim_file" "$tmp_file"
+        local total="${#new_items[@]}"
+        if [ "$total" -gt "$MAX_HISTORY" ]; then
+            local offset=$((total - MAX_HISTORY))
+            new_items=("${new_items[@]:$offset}")
         fi
     fi
 
-    mv "$tmp_file" "$HISTORY_FILE"
+    local hist_dir tmp_file
+    hist_dir="$(dirname "$ACTIVE_HISTORY_FILE")"
+    tmp_file="$(umask 077 && mktemp "$hist_dir/.clipa-hist.XXXXXX")"
+    if [ "${#new_items[@]}" -gt 0 ]; then
+        printf '%s\n' "${new_items[@]}" > "$tmp_file"
+    fi
+    chmod 600 "$tmp_file"
+    mv "$tmp_file" "$ACTIVE_HISTORY_FILE"
+
+    LAST_ENCODED="$encoded"
+    LAST_ACTIVE_FILE="$ACTIVE_HISTORY_FILE"
 }
 
-# Internal hook invoked by `wl-paste --watch` so no bash-only `export -f` is needed.
+# Internal hook invoked by `wl-paste --watch` without relying on bash `export -f`.
 if [ "${1:-}" = "--save-stdin" ]; then
     RAW_INPUT="$(cat)"
     process_and_save "$RAW_INPUT"
@@ -83,6 +89,7 @@ if [ -f "$PID_FILE" ]; then
         exit 1
     fi
 fi
+
 CHILD_PID=""
 cleanup() {
     if [ -n "$CHILD_PID" ]; then
@@ -92,25 +99,9 @@ cleanup() {
 }
 printf '%s\n' "$$" > "$PID_FILE"
 trap cleanup EXIT INT TERM
+trap 'clipa_load_config; LAST_ENCODED=""' HUP
 
-ensure_history_file
-
-resolve_wayland_display() {
-    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        return 0
-    fi
-    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
-        local sock
-        for sock in "$RUNTIME_DIR"/wayland-[0-9]*; do
-            if [ -S "$sock" ]; then
-                WAYLAND_DISPLAY="$(basename "$sock")"
-                export WAYLAND_DISPLAY
-                return 0
-            fi
-        done
-    fi
-    return 1
-}
+clipa_ensure_history_file
 
 find_clipnotify() {
     if [ "${CLIPA_NO_CLIPNOTIFY:-0}" = "1" ]; then
@@ -175,11 +166,10 @@ run_wayland_engine() {
         return 1
     fi
 
-    echo "Wayland environment detected! Using native watch protocols..."
+    echo "Wayland environment detected! Using native watch protocols (storage: $STORAGE_MODE -> $ACTIVE_HISTORY_FILE)..."
     local err_file rc
     err_file="$(mktemp "${RUNTIME_DIR}/clipa-wl-err.XXXXXX")"
-    CLIPA_HISTORY_FILE="$HISTORY_FILE" CLIPA_MAX_HISTORY="$MAX_HISTORY" \
-        wl-paste --type text --watch "$SELF_PATH" --save-stdin 2>"$err_file" &
+    wl-paste --type text --watch "$SELF_PATH" --save-stdin 2>"$err_file" &
     CHILD_PID=$!
     wait "$CHILD_PID"
     rc=$?
@@ -207,7 +197,7 @@ run_x11_engine() {
     local clipnotify_bin current_clip rc
     clipnotify_bin="$(find_clipnotify || true)"
     if [ -n "$clipnotify_bin" ]; then
-        echo "X11 environment detected! Using event-driven clipnotify ($clipnotify_bin) via $reader..."
+        echo "X11 environment detected! Using event-driven clipnotify ($clipnotify_bin) via $reader (storage: $STORAGE_MODE -> $ACTIVE_HISTORY_FILE)..."
         while true; do
             "$clipnotify_bin" &
             CHILD_PID=$!
@@ -226,7 +216,7 @@ run_x11_engine() {
         return 0
     fi
 
-    echo "X11 environment detected! 'clipnotify' not found; using lightweight polling (${POLL_INTERVAL}s) via $reader." >&2
+    echo "X11 environment detected! 'clipnotify' not found; using lightweight polling (${POLL_INTERVAL}s) via $reader (storage: $STORAGE_MODE -> $ACTIVE_HISTORY_FILE)." >&2
     while true; do
         current_clip="$(read_x11_clipboard "$reader")"
         rc=$?
@@ -242,7 +232,7 @@ run_x11_engine() {
 
 echo "Clipa background engine active..."
 
-if resolve_wayland_display; then
+if clipa_resolve_wayland_display; then
     if run_wayland_engine; then
         exit 0
     fi

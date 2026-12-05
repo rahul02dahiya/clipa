@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=clipa-lib
+. "$SCRIPT_DIR/clipa-lib"
+
+clipa_init_runtime
+
 TARGET_DIR="$HOME/.local/bin"
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 AUTOSTART_DIR="$CONFIG_DIR/autostart"
 OS_RELEASE_FILE="${CLIPA_OS_RELEASE:-/etc/os-release}"
 
@@ -81,7 +85,7 @@ ensure_line_in_file() {
 
 PKG_MANAGER="$(detect_pkg_manager)"
 IS_WAYLAND=0
-if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+if clipa_resolve_wayland_display; then
     IS_WAYLAND=1
 fi
 
@@ -89,7 +93,6 @@ echo "Checking system dependencies..."
 
 MISSING_PKGS=()
 
-# At least one menu launcher is required
 HAS_MENU=0
 for launcher in rofi wofi fuzzel dmenu; do
     if command -v "$launcher" >/dev/null 2>&1; then
@@ -101,7 +104,6 @@ if [ "$HAS_MENU" -eq 0 ]; then
     MISSING_PKGS+=("rofi")
 fi
 
-# Clipboard tools depend on active display server
 if [ "$IS_WAYLAND" -eq 1 ]; then
     if ! command -v wl-paste >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
         MISSING_PKGS+=("wl-clipboard")
@@ -124,13 +126,18 @@ fi
 
 echo "All core system dependencies are satisfied."
 
-# Check optional clipnotify on X11 (fallback polling works without it)
 CLIPNOTIFY_FOUND="$(find_clipnotify || true)"
 
 echo "Deploying components to local user space..."
+cp "$SCRIPT_DIR/clipa-lib" "$TARGET_DIR/clipa-lib"
 cp "$SCRIPT_DIR/clipa-monitor" "$TARGET_DIR/clipa-monitor"
 cp "$SCRIPT_DIR/clipa-menu" "$TARGET_DIR/clipa-menu"
+chmod 644 "$TARGET_DIR/clipa-lib"
 chmod +x "$TARGET_DIR/clipa-monitor" "$TARGET_DIR/clipa-menu"
+
+# Create user config file only if not already present (preserves user edits).
+clipa_write_default_config "$CONFIG_FILE"
+clipa_load_config
 
 # Configure PATH idempotently for shells actually present on this system
 PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
@@ -178,12 +185,13 @@ EOF
 
 echo "-------------------------------------------------------"
 echo "Clipa Local Components Configured Successfully"
+echo "Config file: $CONFIG_FILE (STORAGE_MODE=$STORAGE_MODE -> $ACTIVE_HISTORY_FILE)"
 if [ "$IS_WAYLAND" -eq 1 ]; then
     echo "Wayland Environment: Setup is 100% complete."
 elif [ -n "$CLIPNOTIFY_FOUND" ]; then
     echo "X11 Environment: Found clipnotify at $CLIPNOTIFY_FOUND (0% idle CPU mode ready)."
 else
-    echo "X11 Environment: 'clipnotify' not found — polling fallback (0.5s) will be used."
+    echo "X11 Environment: 'clipnotify' not found — polling fallback (${POLL_INTERVAL}s) will be used."
     echo "Optional: Install or compile 'clipnotify' for 0% idle CPU event-driven mode."
 fi
 echo "-------------------------------------------------------"

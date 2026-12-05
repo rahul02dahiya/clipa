@@ -1,40 +1,22 @@
 #!/usr/bin/env bash
 
-UID_NUM="${UID:-$(id -u)}"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
-if [ ! -d "$RUNTIME_DIR" ] || [ ! -w "$RUNTIME_DIR" ]; then
-    RUNTIME_DIR="/tmp"
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-HISTORY_FILE="${CLIPA_HISTORY_FILE:-$HOME/.clipboard_history.txt}"
-LOCK_FILE="$RUNTIME_DIR/clipa-${UID_NUM}.lock"
+# shellcheck source=clipa-lib
+. "$SCRIPT_DIR/clipa-lib"
+
+clipa_init_runtime
+clipa_load_config
+
 CLEAR_LABEL="[Clear Clipboard History]"
 
 trap 'rm -f "$LOCK_FILE"' EXIT INT TERM
 
-mkdir -p "$(dirname "$HISTORY_FILE")"
-[ -f "$HISTORY_FILE" ] || touch "$HISTORY_FILE"
-
-resolve_wayland_display() {
-    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        return 0
-    fi
-    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
-        local sock
-        for sock in "$RUNTIME_DIR"/wayland-[0-9]*; do
-            if [ -S "$sock" ]; then
-                WAYLAND_DISPLAY="$(basename "$sock")"
-                export WAYLAND_DISPLAY
-                return 0
-            fi
-        done
-    fi
-    return 1
-}
+clipa_ensure_history_file
 
 find_menu_backend() {
-    if [ -n "${CLIPA_MENU:-}" ] && command -v "$CLIPA_MENU" >/dev/null 2>&1; then
-        printf '%s' "$CLIPA_MENU"
+    if [ "$MENU_BACKEND_CFG" != "auto" ] && command -v "$MENU_BACKEND_CFG" >/dev/null 2>&1; then
+        printf '%s' "$MENU_BACKEND_CFG"
         return 0
     fi
     local tool
@@ -49,9 +31,9 @@ find_menu_backend() {
 
 reverse_history() {
     if command -v tac >/dev/null 2>&1; then
-        tac "$HISTORY_FILE"
+        tac "$ACTIVE_HISTORY_FILE"
     else
-        awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$HISTORY_FILE"
+        awk '{ lines[NR] = $0 } END { for (i = NR; i >= 1; i--) print lines[i] }' "$ACTIVE_HISTORY_FILE"
     fi
 }
 
@@ -59,18 +41,10 @@ run_menu_prompt() {
     local backend="$1"
     local prompt="$2"
     case "$backend" in
-        rofi)
-            rofi -dmenu -p "$prompt" -config /dev/null
-            ;;
-        wofi)
-            wofi --dmenu --prompt "$prompt"
-            ;;
-        fuzzel)
-            fuzzel --dmenu --prompt "$prompt: "
-            ;;
-        dmenu)
-            dmenu -p "$prompt:" -l 15
-            ;;
+        rofi)   rofi -dmenu -p "$prompt" -config /dev/null ;;
+        wofi)   wofi --dmenu --prompt "$prompt" ;;
+        fuzzel) fuzzel --dmenu --prompt "$prompt: " ;;
+        dmenu)  dmenu -p "$prompt:" -l 15 ;;
     esac
 }
 
@@ -85,7 +59,7 @@ notify_user() {
 }
 
 write_clipboard() {
-    if resolve_wayland_display && command -v wl-copy >/dev/null 2>&1; then
+    if clipa_resolve_wayland_display && command -v wl-copy >/dev/null 2>&1; then
         wl-copy
         return $?
     fi
@@ -113,7 +87,7 @@ if [ -z "$MENU_BACKEND" ]; then
     exit 1
 fi
 
-if [ ! -s "$HISTORY_FILE" ]; then
+if [ ! -s "$ACTIVE_HISTORY_FILE" ]; then
     notify_user "$MENU_BACKEND" "Clipboard history is empty!"
     exit 0
 fi
@@ -137,7 +111,7 @@ fi
 if [ "$EXIT_CODE" -eq 10 ]; then
     CONFIRM="$(printf 'No\nYes\n' | run_menu_prompt "$MENU_BACKEND" "Wipe all clipboard history?")"
     if [ "$CONFIRM" = "Yes" ]; then
-        : > "$HISTORY_FILE"
+        (umask 077 && : > "$ACTIVE_HISTORY_FILE")
         notify_user "$MENU_BACKEND" "Clipboard history has been successfully cleared!"
     fi
     exit 0
@@ -149,13 +123,14 @@ if [ -z "$SELECTION" ] || [ "$EXIT_CODE" -ne 0 ]; then
 fi
 
 # CASE 2: Select and copy exact history entry back to clipboard
-RAW_MATCH="$(grep -F -x -- "$SELECTION" "$HISTORY_FILE" | tail -n 1)"
+RAW_MATCH="$(grep -F -x -- "$SELECTION" "$ACTIVE_HISTORY_FILE" | tail -n 1)"
 if [ -z "$RAW_MATCH" ]; then
     exit 0
 fi
 
+DECODED_TEXT="${RAW_MATCH//\[NEWLINE_PLACEHOLDER\]/$'\n'}"
 touch "$LOCK_FILE"
-printf '%s\n' "$RAW_MATCH" | awk '{ gsub(/\[NEWLINE_PLACEHOLDER\]/, "\n"); printf "%s", $0 }' | write_clipboard
+printf '%s' "$DECODED_TEXT" | write_clipboard
 WRITE_RC=$?
 sleep 0.1
 rm -f "$LOCK_FILE"

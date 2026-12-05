@@ -25,10 +25,10 @@ Ensure your local repository contains the following files before launching the i
 ## Prerequisites
 
 Clipa relies on minimal native tools depending on your display platform:
-* **Wayland**: [rofi](https://github.com/davatorium/rofi), [wl-clipboard](https://github.com/bugaevc/wl-clipboard)
-* **X11 / Xorg**: [rofi](https://github.com/davatorium/rofi), [xclip](https://github.com/astrand/xclip), [clipnotify](https://github.com/cdown/clipnotify)
+* **Wayland**: [wl-clipboard](https://github.com/bugaevc/wl-clipboard) (`wl-paste`, `wl-copy`) + a launcher (`rofi`, `wofi`, `fuzzel`, or `dmenu`)
+* **X11 / Xorg**: `xclip` or `xsel` + a launcher (`rofi`, `dmenu`, `wofi`, or `fuzzel`), plus [clipnotify](https://github.com/cdown/clipnotify) (recommended for 0% idle CPU; Clipa automatically falls back to lightweight polling if `clipnotify` is not installed)
 
-The `setup.sh` installer automatically analyzes your system architecture, verifies present configurations, and outputs the precise instructions if any baseline tool is missing.
+The `setup.sh` installer automatically detects your distribution (`apt`, `pacman`, `dnf`, `zypper`, `apk`, `xbps-install`, `nix`), active display server, and shell (`bash`, `zsh`, `fish`), verifies dependencies, and prints the exact install command if anything is missing.
 
 ## Installation
 
@@ -41,13 +41,14 @@ The `setup.sh` installer automatically analyzes your system architecture, verifi
    ```bash
    ./setup.sh
    ```
-4. Refresh your environment variable profile paths:
-   ```bash
-   source ~/.bashrc
-   ```
+4. Refresh your shell profile if `~/.local/bin` was just added (`source ~/.bashrc`, `source ~/.zshrc`, or restart your terminal).
 
-*Note for Wayland environments (e.g., Ubuntu 22.04): Setup is fully complete at this point.*
-*Note for X11 environments (e.g., Kali Linux): You must compile and deploy [clipnotify](https://github.com/cdown/clipnotify) into your execution path using one of the guides below.*
+## Testing
+
+Run the automated test suite across Wayland, X11, launcher fallbacks, encoding edge cases, and multi-distro `setup.sh` simulation:
+```bash
+./tests/test_clipa.sh
+```
 
 ---
 

@@ -1,59 +1,169 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_DIR="$HOME/.local/bin"
-AUTOSTART_DIR="$HOME/.config/autostart"
-mkdir -p "$TARGET_DIR"
-mkdir -p "$AUTOSTART_DIR"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+AUTOSTART_DIR="$CONFIG_DIR/autostart"
+OS_RELEASE_FILE="${CLIPA_OS_RELEASE:-/etc/os-release}"
+
+mkdir -p "$TARGET_DIR" "$AUTOSTART_DIR"
 
 echo "Welcome to the Clipa Setup Installer"
 
-# SYSTEM DEPENDENCY CHECK
+detect_pkg_manager() {
+    local id="" id_like=""
+    if [ -r "$OS_RELEASE_FILE" ]; then
+        id="$(awk -F= '$1=="ID"{gsub(/"/,"",$2); print tolower($2)}' "$OS_RELEASE_FILE")"
+        id_like="$(awk -F= '$1=="ID_LIKE"{gsub(/"/,"",$2); print tolower($2)}' "$OS_RELEASE_FILE")"
+    fi
+
+    if command -v pacman >/dev/null 2>&1 || [[ "$id $id_like" == *arch* ]]; then
+        printf 'pacman'
+    elif command -v dnf >/dev/null 2>&1 || [[ "$id $id_like" == *fedora* || "$id $id_like" == *rhel* ]]; then
+        printf 'dnf'
+    elif command -v apt-get >/dev/null 2>&1 || command -v apt >/dev/null 2>&1 || [[ "$id $id_like" == *debian* || "$id $id_like" == *ubuntu* ]]; then
+        printf 'apt'
+    elif command -v zypper >/dev/null 2>&1 || [[ "$id $id_like" == *suse* ]]; then
+        printf 'zypper'
+    elif command -v apk >/dev/null 2>&1 || [ "$id" = "alpine" ]; then
+        printf 'apk'
+    elif command -v xbps-install >/dev/null 2>&1 || [ "$id" = "void" ]; then
+        printf 'xbps'
+    elif command -v nix-env >/dev/null 2>&1 || [ "$id" = "nixos" ]; then
+        printf 'nix'
+    else
+        printf 'unknown'
+    fi
+}
+
+format_install_cmd() {
+    local pm="$1"
+    shift
+    local pkgs="$*"
+    case "$pm" in
+        apt)    printf 'sudo apt update && sudo apt install -y %s' "$pkgs" ;;
+        pacman) printf 'sudo pacman -S --needed %s' "$pkgs" ;;
+        dnf)    printf 'sudo dnf install -y %s' "$pkgs" ;;
+        zypper) printf 'sudo zypper install -y %s' "$pkgs" ;;
+        apk)    printf 'sudo apk add %s' "$pkgs" ;;
+        xbps)   printf 'sudo xbps-install -Sy %s' "$pkgs" ;;
+        nix)    printf 'nix-env -iA %s' "$(printf '%s\n' "$pkgs" | sed 's/[^ ]*/nixpkgs.&/g')" ;;
+        *)      printf 'Install using your package manager: %s' "$pkgs" ;;
+    esac
+}
+
+find_clipnotify() {
+    local cand
+    cand="$(command -v clipnotify 2>/dev/null || true)"
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    for cand in "$HOME/.local/bin/clipnotify" "/usr/local/bin/clipnotify" "/usr/bin/clipnotify"; do
+        if [ -x "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+ensure_line_in_file() {
+    local file="$1"
+    local marker="$2"
+    local line="$3"
+    if ! grep -Fq -- "$marker" "$file" 2>/dev/null; then
+        printf '%s\n' "$line" >> "$file"
+        return 0
+    fi
+    return 1
+}
+
+PKG_MANAGER="$(detect_pkg_manager)"
+IS_WAYLAND=0
+if [ -n "${WAYLAND_DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+    IS_WAYLAND=1
+fi
+
 echo "Checking system dependencies..."
 
-# Determine needed tools based on active display server environment
-if [ -n "$WAYLAND_DISPLAY" ]; then
-    REQUIRED_TOOLS=("rofi" "wl-copy" "wl-paste")
-    INSTALL_CMD="sudo apt update && sudo apt install -y rofi wl-clipboard"
-else
-    REQUIRED_TOOLS=("rofi" "xclip")
-    INSTALL_CMD="sudo apt update && sudo apt install -y rofi xclip"
-fi
+MISSING_PKGS=()
 
-MISSING_TOOLS=()
-for tool in "${REQUIRED_TOOLS[@]}"; do
-    if ! command -v "$tool" &> /dev/null; then
-        MISSING_TOOLS+=("$tool")
+# At least one menu launcher is required
+HAS_MENU=0
+for launcher in rofi wofi fuzzel dmenu; do
+    if command -v "$launcher" >/dev/null 2>&1; then
+        HAS_MENU=1
+        break
     fi
 done
+if [ "$HAS_MENU" -eq 0 ]; then
+    MISSING_PKGS+=("rofi")
+fi
 
-# If there are missing system tools, print the exact command and exit
-if [ ${#MISSING_TOOLS[@]} -ne 0 ]; then
-    echo "Error: The following required tools are missing: ${MISSING_TOOLS[*]}"
-    echo "-------------------------------------------------------"
-    echo "Please copy and run the following command to fix this:"
-    echo "   $INSTALL_CMD"
-    echo "-------------------------------------------------------"
-    exit 1
+# Clipboard tools depend on active display server
+if [ "$IS_WAYLAND" -eq 1 ]; then
+    if ! command -v wl-paste >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        MISSING_PKGS+=("wl-clipboard")
+    fi
 else
-    echo "All core system dependencies are satisfied."
+    if ! command -v xclip >/dev/null 2>&1 && ! command -v xsel >/dev/null 2>&1; then
+        MISSING_PKGS+=("xclip")
+    fi
 fi
 
-# DEPLOYMENT ENGINE SETUP
+if [ ${#MISSING_PKGS[@]} -ne 0 ]; then
+    INSTALL_CMD="$(format_install_cmd "$PKG_MANAGER" "${MISSING_PKGS[*]}")"
+    echo "Error: Missing required dependencies: ${MISSING_PKGS[*]}" >&2
+    echo "-------------------------------------------------------" >&2
+    echo "Please run the following command to install them:" >&2
+    echo "   $INSTALL_CMD" >&2
+    echo "-------------------------------------------------------" >&2
+    exit 1
+fi
+
+echo "All core system dependencies are satisfied."
+
+# Check optional clipnotify on X11 (fallback polling works without it)
+CLIPNOTIFY_FOUND="$(find_clipnotify || true)"
+
 echo "Deploying components to local user space..."
-cp clipa-monitor "$TARGET_DIR/clipa-monitor"
-cp clipa-menu "$TARGET_DIR/clipa-menu"
+cp "$SCRIPT_DIR/clipa-monitor" "$TARGET_DIR/clipa-monitor"
+cp "$SCRIPT_DIR/clipa-menu" "$TARGET_DIR/clipa-menu"
+chmod +x "$TARGET_DIR/clipa-monitor" "$TARGET_DIR/clipa-menu"
 
-chmod +x "$TARGET_DIR/clipa-monitor"
-chmod +x "$TARGET_DIR/clipa-menu"
+# Configure PATH idempotently for shells actually present on this system
+PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
+SHELL_NAME="$(basename "${SHELL:-bash}")"
+UPDATED_SHELL_RC=""
 
-# Dynamically link execution profiles if path environment is missing
-if [[ :$PATH: != *:"$HOME/.local/bin":* ]]; then
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
-    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
-    echo "System PATH updated. Please run 'source ~/.bashrc' after installation!"
+if [ -f "$HOME/.bashrc" ] || [ "$SHELL_NAME" = "bash" ]; then
+    if ensure_line_in_file "$HOME/.bashrc" ".local/bin" "$PATH_LINE"; then
+        UPDATED_SHELL_RC="$HOME/.bashrc"
+    fi
 fi
 
-# Generate the background execution loader desktop entry
+if [ -f "$HOME/.zshrc" ] || command -v zsh >/dev/null 2>&1; then
+    if ensure_line_in_file "$HOME/.zshrc" ".local/bin" "$PATH_LINE"; then
+        UPDATED_SHELL_RC="${UPDATED_SHELL_RC:-$HOME/.zshrc}"
+    fi
+fi
+
+if [ -f "$CONFIG_DIR/fish/config.fish" ] || command -v fish >/dev/null 2>&1; then
+    mkdir -p "$CONFIG_DIR/fish"
+    if ensure_line_in_file "$CONFIG_DIR/fish/config.fish" ".local/bin" 'fish_add_path -g "$HOME/.local/bin"'; then
+        UPDATED_SHELL_RC="${UPDATED_SHELL_RC:-$CONFIG_DIR/fish/config.fish}"
+    fi
+fi
+
+if [ -f "$HOME/.profile" ]; then
+    ensure_line_in_file "$HOME/.profile" ".local/bin" "$PATH_LINE" || true
+fi
+
+if [ -n "$UPDATED_SHELL_RC" ]; then
+    echo "System PATH updated in $UPDATED_SHELL_RC."
+fi
+
 echo "Configuring background startup manager..."
 cat <<EOF > "$AUTOSTART_DIR/clipa-monitor.desktop"
 [Desktop Entry]
@@ -68,10 +178,27 @@ EOF
 
 echo "-------------------------------------------------------"
 echo "Clipa Local Components Configured Successfully"
-echo "Ubuntu/Wayland Environment: Setup is 100% complete."
-echo "Kali/X11 Environment: Place your pre-compiled 'clipnotify' binary in: $TARGET_DIR/"
+if [ "$IS_WAYLAND" -eq 1 ]; then
+    echo "Wayland Environment: Setup is 100% complete."
+elif [ -n "$CLIPNOTIFY_FOUND" ]; then
+    echo "X11 Environment: Found clipnotify at $CLIPNOTIFY_FOUND (0% idle CPU mode ready)."
+else
+    echo "X11 Environment: 'clipnotify' not found — polling fallback (0.5s) will be used."
+    echo "Optional: Install or compile 'clipnotify' for 0% idle CPU event-driven mode."
+fi
 echo "-------------------------------------------------------"
 echo "Things to do:"
-echo "1. Run: source ~/.bashrc or source  ~/.zshrc"
-echo "2. Launch the daemon instantly by running: clipa-monitor &"
-echo "3. Bind the command 'clipa-menu' to your [Super + V] keyboard shortcut settings."
+if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+    if [ "$SHELL_NAME" = "zsh" ] && [ -f "$HOME/.zshrc" ]; then
+        echo "1. Run: source ~/.zshrc"
+    elif [ "$SHELL_NAME" = "fish" ]; then
+        echo "1. Run: source \"$CONFIG_DIR/fish/config.fish\""
+    else
+        echo "1. Run: source ~/.bashrc"
+    fi
+    echo "2. Launch the daemon: clipa-monitor &"
+    echo "3. Bind 'clipa-menu' to your [Super + V] shortcut."
+else
+    echo "1. Launch the daemon: clipa-monitor &"
+    echo "2. Bind 'clipa-menu' to your [Super + V] shortcut."
+fi

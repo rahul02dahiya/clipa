@@ -1,77 +1,265 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Path to your clipboard history file
-HISTORY_FILE="$HOME/.clipboard_history.txt"
-CLIPNOTIFYPATH="$HOME/.local/bin/clipnotify"
-LOCK_FILE="/tmp/clipa.lock"
-PID_FILE="/tmp/clipa-monitor.pid"
+UID_NUM="${UID:-$(id -u)}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+if [ ! -d "$RUNTIME_DIR" ] || [ ! -w "$RUNTIME_DIR" ]; then
+    RUNTIME_DIR="/tmp"
+fi
+
+HISTORY_FILE="${CLIPA_HISTORY_FILE:-$HOME/.clipboard_history.txt}"
+MAX_HISTORY="${CLIPA_MAX_HISTORY:-500}"
+POLL_INTERVAL="${CLIPA_POLL_INTERVAL:-0.5}"
+LOCK_FILE="$RUNTIME_DIR/clipa-${UID_NUM}.lock"
+PID_FILE="$RUNTIME_DIR/clipa-monitor-${UID_NUM}.pid"
+SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+
+ensure_history_file() {
+    local hist_dir
+    hist_dir="$(dirname "$HISTORY_FILE")"
+    [ -d "$hist_dir" ] || mkdir -p "$hist_dir"
+    [ -f "$HISTORY_FILE" ] || touch "$HISTORY_FILE"
+}
+
+# Flatten multi-line content onto one row without interpreting escape sequences or flags.
+encode_clipboard() {
+    printf '%s' "$1" | tr -d '\r' | awk 'NR > 1 { printf "[NEWLINE_PLACEHOLDER]" } { printf "%s", $0 }'
+}
+
+process_and_save() {
+    local raw_clip="$1"
+    if [ -z "$raw_clip" ] || [ -f "$LOCK_FILE" ]; then
+        return 0
+    fi
+
+    ensure_history_file
+
+    local encoded
+    encoded="$(encode_clipboard "$raw_clip")"
+    if [ -z "$encoded" ]; then
+        return 0
+    fi
+
+    local last_saved
+    last_saved="$(tail -n 1 "$HISTORY_FILE" 2>/dev/null || true)"
+    if [ "$encoded" = "$last_saved" ]; then
+        return 0
+    fi
+
+    local tmp_file
+    tmp_file="$(mktemp "${RUNTIME_DIR}/clipa-hist.XXXXXX")"
+    if grep -F -x -q -- "$encoded" "$HISTORY_FILE" 2>/dev/null; then
+        grep -F -x -v -- "$encoded" "$HISTORY_FILE" > "$tmp_file" || true
+    else
+        cat "$HISTORY_FILE" > "$tmp_file"
+    fi
+    printf '%s\n' "$encoded" >> "$tmp_file"
+
+    if [[ "$MAX_HISTORY" =~ ^[0-9]+$ ]] && [ "$MAX_HISTORY" -gt 0 ]; then
+        local total_lines
+        total_lines="$(wc -l < "$tmp_file" | tr -d ' ')"
+        if [ "$total_lines" -gt "$MAX_HISTORY" ]; then
+            local trim_file
+            trim_file="$(mktemp "${RUNTIME_DIR}/clipa-trim.XXXXXX")"
+            tail -n "$MAX_HISTORY" "$tmp_file" > "$trim_file"
+            mv "$trim_file" "$tmp_file"
+        fi
+    fi
+
+    mv "$tmp_file" "$HISTORY_FILE"
+}
+
+# Internal hook invoked by `wl-paste --watch` so no bash-only `export -f` is needed.
+if [ "${1:-}" = "--save-stdin" ]; then
+    RAW_INPUT="$(cat)"
+    process_and_save "$RAW_INPUT"
+    exit 0
+fi
 
 # --- Single-instance guard ---
-# Prevents two copies of this daemon racing on the same clipboard events
-# (which was silently doubling/tripling entries history file).
 if [ -f "$PID_FILE" ]; then
-    OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
     if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
         echo "clipa-monitor is already running (PID $OLD_PID). Exiting."
         exit 1
     fi
 fi
-echo $$ > "$PID_FILE"
-trap 'rm -f "$PID_FILE"' EXIT
+CHILD_PID=""
+cleanup() {
+    if [ -n "$CHILD_PID" ]; then
+        kill "$CHILD_PID" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+}
+printf '%s\n' "$$" > "$PID_FILE"
+trap cleanup EXIT INT TERM
 
-# Ensure history file exists so utilities don't throw errors
-touch "$HISTORY_FILE"
+ensure_history_file
 
-# Core formatting block handled via a single-pass optimized function
-process_and_save() {
-    local raw_clip="$1"
-    if [ -z "$raw_clip" ]; then
-        return
+resolve_wayland_display() {
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        return 0
+    fi
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+        local sock
+        for sock in "$RUNTIME_DIR"/wayland-[0-9]*; do
+            if [ -S "$sock" ]; then
+                WAYLAND_DISPLAY="$(basename "$sock")"
+                export WAYLAND_DISPLAY
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+find_clipnotify() {
+    if [ "${CLIPA_NO_CLIPNOTIFY:-0}" = "1" ]; then
+        return 1
+    fi
+    local cand
+    cand="$(command -v clipnotify 2>/dev/null || true)"
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        printf '%s' "$cand"
+        return 0
+    fi
+    for cand in "$HOME/.local/bin/clipnotify" "/usr/local/bin/clipnotify" "/usr/bin/clipnotify"; do
+        if [ -x "$cand" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_x11_reader() {
+    if command -v xclip >/dev/null 2>&1; then
+        printf 'xclip'
+        return 0
+    fi
+    if command -v xsel >/dev/null 2>&1; then
+        printf 'xsel'
+        return 0
+    fi
+    return 1
+}
+
+read_x11_clipboard() {
+    local reader="$1"
+    local err_file out rc
+    err_file="$(mktemp "${RUNTIME_DIR}/clipa-err.XXXXXX")"
+    if [ "$reader" = "xclip" ]; then
+        out="$(xclip -selection clipboard -o 2>"$err_file")"
+        rc=$?
+    else
+        out="$(xsel -ob 2>"$err_file")"
+        rc=$?
     fi
 
-    # Anti-loop check: Ignore the event if clipa-menu created the lock file
-    if [ -f "$LOCK_FILE" ]; then
-        return
+    if [ "$rc" -ne 0 ]; then
+        if grep -qiE 'open.*display|cannot open' "$err_file" 2>/dev/null; then
+            rm -f "$err_file"
+            return 2
+        fi
+        rm -f "$err_file"
+        return 1
     fi
 
-    # Flatten multi-line content onto one row using the same placeholder
-    # scheme clipa-menu already knows how to decode.
-    local encoded
-    encoded=$(printf '%s' "$raw_clip" | awk 'BEGIN{ORS="[NEWLINE_PLACEHOLDER]"} {print}')
-    encoded="${encoded%\[NEWLINE_PLACEHOLDER\]}"
+    rm -f "$err_file"
+    printf '%s' "$out"
+    return 0
+}
 
-    local last_saved
-    last_saved=$(tail -n 1 "$HISTORY_FILE" 2>/dev/null)
-
-    # Only append if this is genuinely different from the last entry
-    if [ "$encoded" != "$last_saved" ]; then
-        echo "$encoded" >> "$HISTORY_FILE"
+run_wayland_engine() {
+    if ! command -v wl-paste >/dev/null 2>&1; then
+        echo "Error: Wayland detected, but 'wl-paste' (wl-clipboard) is not installed." >&2
+        return 1
     fi
+
+    echo "Wayland environment detected! Using native watch protocols..."
+    local err_file rc
+    err_file="$(mktemp "${RUNTIME_DIR}/clipa-wl-err.XXXXXX")"
+    CLIPA_HISTORY_FILE="$HISTORY_FILE" CLIPA_MAX_HISTORY="$MAX_HISTORY" \
+        wl-paste --type text --watch "$SELF_PATH" --save-stdin 2>"$err_file" &
+    CHILD_PID=$!
+    wait "$CHILD_PID"
+    rc=$?
+    CHILD_PID=""
+
+    if [ "$rc" -ne 0 ] && [ -s "$err_file" ]; then
+        cat "$err_file" >&2
+    fi
+    rm -f "$err_file"
+    return "$rc"
+}
+
+run_x11_engine() {
+    if [ -z "${DISPLAY:-}" ]; then
+        echo "Error: X11 selected, but DISPLAY is unset." >&2
+        return 1
+    fi
+
+    local reader
+    reader="$(find_x11_reader)" || {
+        echo "Error: X11 detected, but neither 'xclip' nor 'xsel' is installed." >&2
+        return 1
+    }
+
+    local clipnotify_bin current_clip rc
+    clipnotify_bin="$(find_clipnotify || true)"
+    if [ -n "$clipnotify_bin" ]; then
+        echo "X11 environment detected! Using event-driven clipnotify ($clipnotify_bin) via $reader..."
+        while true; do
+            "$clipnotify_bin" &
+            CHILD_PID=$!
+            wait "$CHILD_PID"
+            rc=$?
+            CHILD_PID=""
+            [ "$rc" -ne 0 ] && break
+            current_clip="$(read_x11_clipboard "$reader")"
+            rc=$?
+            if [ "$rc" -eq 0 ]; then
+                process_and_save "$current_clip"
+            elif [ "$rc" -eq 2 ]; then
+                break
+            fi
+        done
+        return 0
+    fi
+
+    echo "X11 environment detected! 'clipnotify' not found; using lightweight polling (${POLL_INTERVAL}s) via $reader." >&2
+    while true; do
+        current_clip="$(read_x11_clipboard "$reader")"
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            process_and_save "$current_clip"
+        elif [ "$rc" -eq 2 ]; then
+            break
+        fi
+        sleep "$POLL_INTERVAL"
+    done
+    return 0
 }
 
 echo "Clipa background engine active..."
 
-# ENGINE MODE 1: WAYLAND DETECTION (e.g., Ubuntu 22 without Sudo)
-if [ -n "$WAYLAND_DISPLAY" ]; then
-    echo "Wayland environment detected! Using native watch protocols..."
-    export -f process_and_save
-    export HISTORY_FILE
-    export LOCK_FILE
-
-    # Event-driven mechanism completely native to Wayland user space
-    wl-paste --type text --watch bash -c 'process_and_save "$(cat)"'
-    exit 0
-fi
-
-# ENGINE MODE 2: X11 MONITORING (e.g., Kali Linux with compiled clipnotify)
-if [ -f "$CLIPNOTIFYPATH" ]; then
-    echo "X11 environment detected! Using compiled clipnotify hook..."
-    while "$CLIPNOTIFYPATH"; do
-        CURRENT_CLIP=$(xclip -selection clipboard -o 2>/dev/null)
-        process_and_save "$CURRENT_CLIP"
-    done
-else
-    echo "Error: Neither Wayland display nor clipnotify binary found."
-    echo "Please run setup.sh to configure the platform dependencies correctly."
+if resolve_wayland_display; then
+    if run_wayland_engine; then
+        exit 0
+    fi
+    if [ -n "${DISPLAY:-}" ]; then
+        echo "Wayland clipboard watch unavailable; falling back to X11/XWayland..." >&2
+        run_x11_engine && exit 0
+    fi
+    echo "Please run setup.sh to configure the platform dependencies correctly." >&2
     exit 1
 fi
+
+if [ -n "${DISPLAY:-}" ] || [ "${XDG_SESSION_TYPE:-}" = "x11" ]; then
+    run_x11_engine && exit 0
+    echo "Please run setup.sh to configure the platform dependencies correctly." >&2
+    exit 1
+fi
+
+echo "Error: No active graphical display found (WAYLAND_DISPLAY and DISPLAY are unset)." >&2
+echo "Please run setup.sh to configure the platform dependencies correctly." >&2
+exit 1

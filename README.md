@@ -19,7 +19,8 @@ Ensure your local repository contains the following files before launching the i
 ```text
 ├── clipa-monitor   # Background clipboard event listener daemon
 ├── clipa-menu      # Graphical search and selection interface
-└── setup.sh        # Deployment script
+├── setup.sh        # Universal Linux setup script
+└── tests/          # Automated test suite
 ```
 
 ## Prerequisites
@@ -29,6 +30,21 @@ Clipa relies on minimal native tools depending on your display platform:
 * **X11 / Xorg**: `xclip` or `xsel` + a launcher (`rofi`, `dmenu`, `wofi`, or `fuzzel`), plus [clipnotify](https://github.com/cdown/clipnotify) (recommended for 0% idle CPU; Clipa automatically falls back to lightweight polling if `clipnotify` is not installed)
 
 The `setup.sh` installer automatically detects your distribution (`apt`, `pacman`, `dnf`, `zypper`, `apk`, `xbps-install`, `nix`), active display server, and shell (`bash`, `zsh`, `fish`), verifies dependencies, and prints the exact install command if anything is missing.
+
+### Quick Dependency Install by Distro
+
+* **Arch Linux / Manjaro / EndeavourOS:**
+  * X11: `sudo pacman -S --needed rofi xclip clipnotify`
+  * Wayland: `sudo pacman -S --needed rofi wl-clipboard` *(or `wofi` / `fuzzel` instead of `rofi`)*
+* **Debian / Ubuntu / Kali / Mint:**
+  * X11: `sudo apt update && sudo apt install -y rofi xclip` *(see optional `clipnotify` build guide below)*
+  * Wayland: `sudo apt update && sudo apt install -y rofi wl-clipboard`
+* **Fedora / RHEL:**
+  * X11: `sudo dnf install -y rofi xclip`
+  * Wayland: `sudo dnf install -y rofi wl-clipboard`
+* **Alpine Linux:**
+  * X11: `sudo apk add rofi xclip`
+  * Wayland: `sudo apk add wofi wl-clipboard`
 
 ## Installation
 
@@ -52,75 +68,95 @@ Run the automated test suite across Wayland, X11, launcher fallbacks, encoding e
 
 ---
 
-## Clipnotify Compilation Guide (X11 Environments)
+## Clipnotify Guide (X11 Environments)
 
-[clipnotify](https://github.com/cdown/clipnotify) is a specialized utility that hooks directly into the low-level X11 `XFixes` framework. This ensures the background script rests at 0% CPU utilization until a copy event fires. Because it is absent from standard package managers, select one of the compilation options below based on your permission constraints.
+[clipnotify](https://github.com/cdown/clipnotify) hooks directly into the low-level X11 `XFixes` framework so `clipa-monitor` stays at 0% idle CPU until a copy event fires. *(If `clipnotify` is not installed, `clipa-monitor` still works automatically using lightweight polling.)*
 
-### Method A: Native Installation (Requires Sudo Access)
+### Arch Linux (Official Repository)
 
-If you have root administrative access on the host operating system, you can compile and register the binary globally across the machine:
+On Arch Linux, `clipnotify` is available directly in the `extra` repository:
+```bash
+sudo pacman -S --needed clipnotify
+```
 
-1. Update package indices and pull the developer toolchains alongside X11 library header extensions:
-   ```bash
-   sudo apt update && sudo apt install -y build-essential libx11-dev libxtst-dev git
-   ```
-2. Fetch the latest utility codebase from source control:
+### Method A: Compile & Install Globally (Debian/Ubuntu/Fedora, Requires Sudo)
+
+1. Install build tools and X11/Xfixes development headers:
+   * **Debian/Ubuntu/Kali:** `sudo apt update && sudo apt install -y build-essential libx11-dev libxfixes-dev libxtst-dev git`
+   * **Fedora:** `sudo dnf install -y gcc make libX11-devel libXfixes-devel git`
+2. Fetch and compile `clipnotify`:
    ```bash
    git clone https://github.com/cdown/clipnotify.git
-   ```
-3. Navigate into the directory and invoke the compiler engine:
-   ```bash
    cd clipnotify
    make
-   ```
-4. Move the finished binary structure into system application spaces globally:
-   ```bash
    sudo make install
    ```
-5. Confirm the system pathways resolve the application correctly:
+3. Confirm it is on your `PATH`:
    ```bash
    which clipnotify
    ```
    *Expected output: `/usr/local/bin/clipnotify` or `/usr/bin/clipnotify`*
 
-### Method B: Portable User Space Installation (No Sudo Access)
+### Method B: Portable User-Space Build (No Sudo)
 
-If you are operating in a restricted user workspace without root credentials, you can pull the raw source file directly and compile it locally within your personal scope using standard `gcc`:
-
-1. Ensure the system administrator has previously installed `gcc` and the X11 expansion headers (`libx11-dev`, `libxtst-dev`).
-2. Fetch the latest utility codebase from source control:
-   ```bash
-   git clone https://github.com/cdown/clipnotify.git
-   ```
-3. Navigate into the directory:
-   ```bash
-   cd clipnotify
-   ```
-4. Execute `gcc` manually, explicitly linking the compiler outputs to your local architecture frameworks:
-   ```bash
-   gcc clipnotify.c -o clipnotify -lX11 -lXfixes
-   ```
-5. Deploy the compiled portable binary file straight into your local user execution directory:
-   ```bash
-   cp clipnotify ~/.local/bin/
-   chmod +x ~/.local/bin/clipnotify
-   ```
+If `gcc`, `libX11`, and `libXfixes` headers are already installed on the machine:
+```bash
+git clone https://github.com/cdown/clipnotify.git
+cd clipnotify
+gcc clipnotify.c -o clipnotify -lX11 -lXfixes
+cp clipnotify ~/.local/bin/
+chmod +x ~/.local/bin/clipnotify
+```
 ---
 
-## System Configuration & Keybindings
+## System Configuration & Keybindings (`Super + V` / `Win + V`)
 
-To emulate the "Windows + V" clipboard menu deployment exactly, assign the execution sequence to your global desktop hotkeys:
+To emulate the "Windows + V" clipboard menu, bind `~/.local/bin/clipa-menu` to `Super + V` in your desktop environment or window manager:
 
-### XFCE Desktop Integration (Default Kali Linux)
+### i3wm (Arch Linux / X11)
+1. Ensure autostart runs (either via `dex` or an explicit `exec` line in `~/.config/i3/config`):
+   ```i3config
+   exec --no-startup-id dex --autostart --environment i3
+   # Or, if you don't use dex:
+   # exec --no-startup-id ~/.local/bin/clipa-monitor
+   ```
+2. By default, i3 binds `$mod+v` (`Win + V`) to `split v`. Move or remove `bindsym $mod+v split v` in `~/.config/i3/config` (e.g. rebind it to `$mod+Shift+v` or `$mod+b`), then add:
+   ```i3config
+   bindsym $mod+v exec --no-startup-id $HOME/.local/bin/clipa-menu
+   ```
+3. Reload i3 with **`$mod + Shift + c`** (or `i3-msg reload`).
+
+### Sway / Hyprland (Wayland)
+* **Hyprland (`~/.config/hypr/hyprland.conf`):**
+  ```ini
+  exec-once = ~/.local/bin/clipa-monitor
+  bind = $mainMod, V, exec, ~/.local/bin/clipa-menu
+  ```
+* **Sway (`~/.config/sway/config`):**
+  ```swayconfig
+  exec ~/.local/bin/clipa-monitor
+  bindsym $mod+v exec ~/.local/bin/clipa-menu
+  ```
+
+### XFCE Desktop Integration (Kali / Xubuntu)
 1. Navigate to **Applications** -> **Settings** -> **Keyboard**.
 2. Select the **Application Shortcuts** tab and click **Add**.
-3. Set the Command target field explicitly to: `clipa-menu`
-4. Click **OK** and assign your physical key stroke combination trigger by pressing **`Super Key + V`** (registers visually as `Super+V` or `Mod4+V`).
+3. Set Command to: `clipa-menu` (or `~/.local/bin/clipa-menu`).
+4. Click **OK** and press **`Super + V`**.
 
-### GNOME Desktop Integration (Default Ubuntu)
-1. Open system **Settings** and head to **Keyboard** -> **Keyboard Shortcuts** -> **View and Customise Shortcuts**.
-2. Select **Custom Shortcuts** at the bottom and click the add option.
-3. Input the parameters manually:
-   * **Name**: Clipa Menu
-   * **Command**: clipa-menu
-   * **Shortcut**: `Super + V`
+### GNOME Desktop Integration (Ubuntu / Fedora)
+1. Open **Settings** -> **Keyboard** -> **Keyboard Shortcuts** -> **View and Customise Shortcuts** -> **Custom Shortcuts**.
+2. Add a shortcut with **Name**: `Clipa Menu`, **Command**: `clipa-menu`, **Shortcut**: `Super + V`.
+
+### KDE Plasma
+1. Open **System Settings** -> **Shortcuts** -> **Add New** -> **Command or Script...**
+2. Set the command to `~/.local/bin/clipa-menu` and assign **`Meta + V`**.
+
+---
+
+## Troubleshooting
+
+* **`Win + V` doesn't open `clipa-menu` in i3:** Check `~/.config/i3/config` for an existing `bindsym $mod+v split v` binding and replace/move it, then run `i3-msg reload`.
+* **Daemon doesn't start after login on a window manager:** Minimal WMs (like `dwm`, `bspwm`, or `i3` without `dex`) ignore `~/.config/autostart/*.desktop`. Add `~/.local/bin/clipa-monitor &` to your `~/.xinitrc` or WM startup config.
+* **`clipa-menu` says `No supported launcher found`:** Install any of `rofi`, `wofi`, `fuzzel`, or `dmenu`, or set `CLIPA_MENU` to your preferred launcher.
+* **Clipboard entries aren't being captured on Wayland:** Ensure `wl-clipboard` is installed. If your compositor blocks `wlr-data-control` and XWayland (`DISPLAY`) is active, `clipa-monitor` automatically falls back to X11 monitoring (`xclip` or `xsel`).
